@@ -2,7 +2,7 @@
 
 A personal chess analysis platform that imports your Chess.com games and provides AI-powered coaching using Stockfish and Qwen.
 
-![Chess Queen](frontend/public/chess-asset.png)
+![Chess Queen App](app_screenshot.png)
 
 ## Features
 
