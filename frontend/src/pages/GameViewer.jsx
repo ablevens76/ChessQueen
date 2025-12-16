@@ -21,6 +21,7 @@ export default function GameViewer() {
     // Review mode state
     const [reviewMode, setReviewMode] = useState(false);
     const [gameAnalysis, setGameAnalysis] = useState([]);
+    const [gameSummary, setGameSummary] = useState(null);
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [isPlaying, setIsPlaying] = useState(false);
     const playIntervalRef = useRef(null);
@@ -89,13 +90,17 @@ export default function GameViewer() {
         setReviewMode(true);
         setIsAnalyzing(true);
         setMoveIndex(0);
+        setGameSummary(null);
 
         try {
             const res = await axios.post('/api/review/analyze-game', {
                 pgn_text: gameData.pgn_text,
+                white_name: gameData.white_username,
+                black_name: gameData.black_username,
                 depth: 12
             });
-            setGameAnalysis(res.data);
+            setGameAnalysis(res.data.moves);
+            setGameSummary(res.data.summary);
         } catch (err) {
             console.error("Analysis failed:", err);
         } finally {
@@ -150,6 +155,31 @@ export default function GameViewer() {
                     </h2>
                     <div className="text-slate-400 text-sm">{new Date(gameData.date_played).toLocaleDateString()}</div>
 
+                    {/* Estimated Ratings (shown in review mode) */}
+                    {reviewMode && gameSummary && (
+                        <div className="mt-3 flex items-center justify-center gap-8">
+                            <div className="text-center">
+                                <div className="text-xs text-slate-500 uppercase">White played like</div>
+                                <div className="text-2xl font-bold text-white bg-slate-800 px-4 py-1 rounded-lg">
+                                    ~{gameSummary.white_rating}
+                                </div>
+                            </div>
+                            <div className="text-center">
+                                <div className="text-xs text-slate-500 uppercase">Black played like</div>
+                                <div className="text-2xl font-bold text-slate-300 bg-slate-800 px-4 py-1 rounded-lg border border-slate-600">
+                                    ~{gameSummary.black_rating}
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Queen's Game Summary (shown in review mode) */}
+                    {reviewMode && gameSummary && (
+                        <div className="mt-3 max-w-lg mx-auto p-3 bg-purple-900/30 rounded-lg border border-purple-800">
+                            <div className="text-sm text-purple-200">{gameSummary.queen_summary}</div>
+                        </div>
+                    )}
+
                     {/* Opening Info */}
                     <div className="mt-2 flex items-center justify-center gap-2 flex-wrap">
                         {bookStatus.name && (
@@ -197,9 +227,14 @@ export default function GameViewer() {
                         >
                             🎬 Analyze Game
                         </button>
+                    ) : isAnalyzing ? (
+                        <div className="flex items-center gap-3 px-4 py-2 bg-indigo-900 rounded text-indigo-200">
+                            <div className="w-5 h-5 border-2 border-indigo-400 border-t-transparent rounded-full animate-spin"></div>
+                            <span>Analyzing with Stockfish...</span>
+                        </div>
                     ) : (
                         <button
-                            onClick={() => { setReviewMode(false); setIsPlaying(false); }}
+                            onClick={() => { setReviewMode(false); setIsPlaying(false); setGameSummary(null); }}
                             className="px-4 py-2 bg-slate-600 hover:bg-slate-500 rounded text-white font-bold transition-colors"
                         >
                             Exit Review
