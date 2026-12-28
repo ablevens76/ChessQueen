@@ -1,20 +1,63 @@
-from fastapi import APIRouter, Depends
-from sqlmodel import Session, select
-from typing import List
-from ..database import get_session
-from ..models import Game
+from __future__ import annotations
 
-router = APIRouter()
+from typing import List, Optional
 
-@router.get("/games", response_model=List[Game])
-def list_games(limit: int = 50, session: Session = Depends(get_session)):
-    statement = select(Game).order_by(Game.date_played.desc()).limit(limit)
-    results = session.exec(statement).all()
-    return results
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 
-@router.get("/game/{game_id}", response_model=Game)
-def get_game(game_id: str, session: Session = Depends(get_session)):
-    game = session.get(Game, game_id)
+from .. import config, database
+from ..models import GameOut, PgnImportRequest
+from ..services import ingest
+
+router = APIRouter(prefix="/api", tags=["games"])
+
+
+@router.get("/games", response_model=List[GameOut])
+def list_games(
+    username: Optional[str] = Query(default=None, max_length=40),
+    limit: int = Query(default=50, ge=1, le=config.MAX_GAMES_LIMIT),
+):
+    return database.list_games(username=username, limit=limit)
+
+
+@router.get("/game/{game_id}", response_model=GameOut)
+def get_game(game_id: str):
+    game = database.get_game(game_id)
     if not game:
-        return None # Or 404
+        raise HTTPException(status_code=404, detail="Game not found.")
     return game
+
+
+@router.delete("/game/{game_id}")
+def delete_game(game_id: str):
+    deleted = database.delete_game(game_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Game not found.")
+    return {"deleted": True, "id": game_id}
+
+
+@router.post("/games/import-pgn", response_model=List[GameOut])
+def import_pgn(payload: PgnImportRequest):
+    try:
+        return ingest.import_pgn_text(payload.pgn_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/games/seed-demo", response_model=List[GameOut])
+def seed_demo():
+    return ingest.seed_demo_games()
+
+
+@router.post("/games/import/{username}")
+def import_games_alias(
+    username: str,
+    background_tasks: BackgroundTasks,
+    source: str = Query(default="chesscom", pattern="^(chesscom|lichess)$"),
+):
+    """README-documented alias for `/api/sync/{username}`."""
+    try:
+        clean_user = ingest.validate_username(username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    background_tasks.add_task(ingest.ingest_games_for_player, clean_user, source)
+    return {"status": f"Sync started for {clean_user}", "username": clean_user, "source": source}

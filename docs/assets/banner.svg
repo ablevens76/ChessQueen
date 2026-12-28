@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <defs>
+    <linearGradient id="heroBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#020617"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="55%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="curveFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.02"/>
+    </linearGradient>
+    <pattern id="boardGrid" width="44" height="44" patternUnits="userSpaceOnUse">
+      <rect width="22" height="22" fill="#1e293b" fill-opacity="0.35"/>
+      <rect x="22" y="22" width="22" height="22" fill="#1e293b" fill-opacity="0.35"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="320" rx="18" fill="url(#heroBg)"/>
+  <rect x="780" y="34" width="352" height="252" rx="12" fill="url(#boardGrid)" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Subtle glowing evaluation curve across bottom right -->
+  <path d="M 790 210 Q 830 205 860 185 T 930 198 T 990 120 T 1055 95 T 1120 68 L 1120 278 L 790 278 Z" fill="url(#curveFill)"/>
+  <path d="M 790 210 Q 830 205 860 185 T 930 198 T 990 120 T 1055 95 T 1120 68" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Tactical SVG arrow -->
+  <line x1="850" y1="220" x2="985" y2="122" stroke="#a855f7" stroke-width="5" stroke-dasharray="10 7" stroke-linecap="round" opacity="0.9"/>
+  <circle cx="990" cy="118" r="7" fill="#22d3ee" stroke="#020617" stroke-width="2"/>
+  <circle cx="930" cy="198" r="6" fill="#ef4444" stroke="#020617" stroke-width="2"/>
+
+  <!-- Queen Crown Emblem -->
+  <g transform="translate(68, 76)">
+    <rect width="84" height="84" rx="20" fill="#0f172a" stroke="#334155" stroke-width="2"/>
+    <path d="M16 58 L22 27 L35 42 L42 18 L49 42 L62 27 L68 58 Z" fill="url(#accentGrad)" stroke="#ecfdf5" stroke-width="1.5" stroke-linejoin="round"/>
+    <rect x="19" y="62" width="46" height="6" rx="3" fill="url(#accentGrad)"/>
+    <circle cx="22" cy="24" r="3.2" fill="#6ee7b7"/>
+    <circle cx="42" cy="15" r="3.8" fill="#fde68a"/>
+    <circle cx="62" cy="24" r="3.2" fill="#c084fc"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="178" y="122" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="56" font-weight="800" fill="#f8fafc" letter-spacing="-1">
+    Chess<tspan fill="url(#accentGrad)">Queen</tspan>
+  </text>
+  <text x="180" y="160" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="20" fill="#94a3b8" font-weight="500">
+    Scientific AI Chess Coach • Win% Accuracy • Tactical Dossier • SM-2 Drills
+  </text>
+
+  <!-- Feature Pills -->
+  <g font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700">
+    <rect x="70" y="206" width="166" height="34" rx="17" fill="#064e3b" stroke="#10b981"/>
+    <text x="153" y="228" text-anchor="middle" fill="#a7f3d0">Win% Accuracy Math</text>
+
+    <rect x="248" y="206" width="166" height="34" rx="17" fill="#3b0764" stroke="#a855f7"/>
+    <text x="331" y="228" text-anchor="middle" fill="#e9d5ff">Zero-Hallucination AI</text>
+
+    <rect x="426" y="206" width="150" height="34" rx="17" fill="#172554" stroke="#22d3ee"/>
+    <text x="501" y="228" text-anchor="middle" fill="#bae6fd">Blunder Rewind</text>
+
+    <rect x="588" y="206" width="156" height="34" rx="17" fill="#422006" stroke="#f59e0b"/>
+    <text x="666" y="228" text-anchor="middle" fill="#fde68a">Zobrist 3,622 ECO</text>
+  </g>
+</svg>

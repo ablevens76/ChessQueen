@@ -1,68 +1,26 @@
+from __future__ import annotations
+
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import List, Dict, Optional
-from ..services.game_review import analyze_full_game, generate_move_commentary, generate_game_summary
+
+from ..models import GameReviewRequest, GameReviewResponse
+from ..services.game_review import analyze_full_game
 
 router = APIRouter(prefix="/api/review", tags=["review"])
 
 
-class GameReviewRequest(BaseModel):
-    pgn_text: str
-    white_name: str = "White"
-    black_name: str = "Black"
-    depth: int = 12
-
-
-class MoveAnalysis(BaseModel):
-    move_index: int
-    move: str
-    is_white: bool
-    eval_before: int
-    eval_after: int
-    cp_loss: int
-    classification: str
-    emoji: str
-    best_move: Optional[str]
-    fen_after: str
-    commentary: str
-
-
-class GameSummary(BaseModel):
-    white_rating: int
-    black_rating: int
-    white_stats: Dict
-    black_stats: Dict
-    white_avg_cpl: float
-    black_avg_cpl: float
-    queen_summary: str
-
-
-class GameReviewResponse(BaseModel):
-    moves: List[Dict]
-    summary: Dict
-
-
-@router.post("/analyze-game")
-async def review_game(request: GameReviewRequest) -> Dict:
-    """Analyze all moves in a game and return classifications with ratings summary."""
+@router.post("/analyze-game", response_model=GameReviewResponse)
+def review_game(request: GameReviewRequest):
+    """Analyze every move in a game using single-pass Win% accuracy, MultiPV gap, and caching."""
     try:
-        analysis = analyze_full_game(request.pgn_text, request.depth)
-        
-        # Add commentary to each move
-        for move in analysis:
-            move["commentary"] = generate_move_commentary(move)
-        
-        # Generate game summary with ratings
-        summary = generate_game_summary(
-            analysis, 
-            white_name=request.white_name, 
-            black_name=request.black_name
+        return analyze_full_game(
+            pgn_text=request.pgn_text,
+            white_name=request.white_name,
+            black_name=request.black_name,
+            depth=request.depth,
+            game_id=request.game_id,
+            force=request.force,
+            white_elo=request.white_elo,
+            black_elo=request.black_elo,
         )
-        
-        return {
-            "moves": analysis,
-            "summary": summary
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

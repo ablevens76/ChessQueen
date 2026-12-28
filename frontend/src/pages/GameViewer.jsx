@@ -1,7 +1,16 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
 import { Chess } from 'chess.js';
-import axios from 'axios';
+import { api } from '../api/client';
+import { useGameStore } from '../state/store';
+import { useChessKeyboard } from '../hooks/useChessKeyboard';
+import { sound } from '../utils/sound';
+import {
+  STARTING_FEN,
+  parsePgnTimeline,
+  parseUciMove,
+  plyToMoveLabel,
+} from '../utils/chessFormat';
 import ChessBoard from '../components/ChessBoard';
 import MoveList from '../components/MoveList';
 import QueenChat from '../components/QueenChat';
@@ -10,263 +19,529 @@ import CapturedPieces from '../components/CapturedPieces';
 import GameReviewPanel from '../components/GameReviewPanel';
 
 export default function GameViewer() {
-    const { gameId } = useParams();
-    const navigate = useNavigate();
-    const [gameData, setGameData] = useState(null);
-    const [moveIndex, setMoveIndex] = useState(0);
-    const [history, setHistory] = useState([]);
-    const [currentFen, setCurrentFen] = useState("start");
-    const [openingInfo, setOpeningInfo] = useState({ bookEndIndex: -1, eco: null, name: null });
+  const { gameId } = useParams();
+  const navigate = useNavigate();
 
-    // Review mode state
-    const [reviewMode, setReviewMode] = useState(false);
-    const [gameAnalysis, setGameAnalysis] = useState([]);
-    const [gameSummary, setGameSummary] = useState(null);
-    const [isAnalyzing, setIsAnalyzing] = useState(false);
-    const [isPlaying, setIsPlaying] = useState(false);
-    const playIntervalRef = useRef(null);
+  const currentUser = useGameStore((s) => s.currentUser);
+  const soundEnabled = useGameStore((s) => s.soundEnabled);
+  const showThreats = useGameStore((s) => s.showThreats);
+  const toggleThreats = useGameStore((s) => s.toggleThreats);
+  const reviewCache = useGameStore((s) => s.reviewCache);
+  const setReviewCache = useGameStore((s) => s.setReviewCache);
 
-    // Fetch game data
-    useEffect(() => {
-        if (!gameId) return;
-        axios.get(`/api/game/${gameId}`)
-            .then(res => {
-                setGameData(res.data);
-                const chess = new Chess();
-                chess.loadPgn(res.data.pgn_text);
-                const moves = chess.history();
-                setHistory(moves);
-                setMoveIndex(moves.length);
+  const [gameData, setGameData] = useState(null);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [timeline, setTimeline] = useState({
+    fens: [STARTING_FEN],
+    lastMoves: [null],
+    inCheckSquares: [null],
+    sanMoves: [],
+    verboseMoves: [],
+  });
+  const [moveIndex, setMoveIndex] = useState(0);
+  const [isFlipped, setIsFlipped] = useState(false);
+  const [openingInfo, setOpeningInfo] = useState({ bookEndIndex: -1, eco: null, name: null });
 
-                const endChess = new Chess();
-                endChess.loadPgn(res.data.pgn_text);
-                setCurrentFen(endChess.fen());
+  const [reviewMode, setReviewMode] = useState(false);
+  const [gameAnalysis, setGameAnalysis] = useState([]);
+  const [gameSummary, setGameSummary] = useState(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const playIntervalRef = useRef(null);
 
-                findOpening(moves);
+  // Blunder Rewind active-recall drill state
+  const [drillActive, setDrillActive] = useState(false);
+  const [drillQueue, setDrillQueue] = useState([]);
+  const [drillIdx, setDrillIdx] = useState(0);
+  const [drillHintLevel, setDrillHintLevel] = useState(0);
+  const [drillFeedback, setDrillFeedback] = useState('');
+  const [drillRedeemed, setDrillRedeemed] = useState(0);
+
+  // Load game once per gameId and reset game-scoped state cleanly
+  useEffect(() => {
+    if (!gameId) return;
+    const controller = new AbortController();
+    setErrorMsg('');
+    setGameData(null);
+    setReviewMode(false);
+    setIsPlaying(false);
+    setDrillActive(false);
+
+    const cached = reviewCache[gameId];
+    setGameAnalysis(cached?.moves || []);
+    setGameSummary(cached?.summary || null);
+
+    api
+      .getGame(gameId, controller.signal)
+      .then((data) => {
+        setGameData(data);
+        const parsed = parsePgnTimeline(data.pgn_text);
+        setTimeline(parsed);
+        setMoveIndex(parsed.sanMoves.length);
+        const u = currentUser.toLowerCase();
+        setIsFlipped(Boolean(u && data.black_username?.toLowerCase() === u));
+
+        api
+          .analyzeOpeningEco(parsed.sanMoves, controller.signal)
+          .then((res) =>
+            setOpeningInfo({
+              bookEndIndex: res.book_end_index ?? -1,
+              eco: res.eco ?? data.eco ?? null,
+              name: res.name ?? data.opening_name ?? null,
             })
-            .catch(err => console.error(err));
-    }, [gameId]);
+          )
+          .catch(() => {});
+      })
+      .catch((err) => {
+        if (err.name !== 'CanceledError' && err.code !== 'ERR_CANCELED') {
+          setErrorMsg(err.response?.data?.detail || 'Could not load game.');
+        }
+      });
 
-    const findOpening = async (moves) => {
-        try {
-            const res = await axios.post('/api/analyze/opening/eco', moves);
-            setOpeningInfo({ bookEndIndex: res.data.book_end_index, eco: res.data.eco, name: res.data.name });
-        } catch (err) { }
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gameId]);
+
+  // Pure auto-play effect (no side effects inside state updater!)
+  useEffect(() => {
+    if (isPlaying && reviewMode && !drillActive) {
+      playIntervalRef.current = setInterval(() => {
+        setMoveIndex((prev) => Math.min(timeline.sanMoves.length, prev + 1));
+      }, 1700);
+    }
+    return () => {
+      if (playIntervalRef.current) clearInterval(playIntervalRef.current);
     };
+  }, [isPlaying, reviewMode, drillActive, timeline.sanMoves.length]);
 
-    useEffect(() => {
-        if (history.length === 0) return;
-        const chess = new Chess();
-        for (let i = 0; i < moveIndex; i++) {
-            if (history[i]) chess.move(history[i]);
-        }
-        setCurrentFen(chess.fen());
-    }, [history, moveIndex]);
+  useEffect(() => {
+    if (isPlaying && moveIndex >= timeline.sanMoves.length) {
+      setIsPlaying(false);
+    }
+  }, [isPlaying, moveIndex, timeline.sanMoves.length]);
 
-    // Auto-play logic
-    useEffect(() => {
-        if (isPlaying && reviewMode) {
-            playIntervalRef.current = setInterval(() => {
-                setMoveIndex(prev => {
-                    if (prev >= history.length) {
-                        setIsPlaying(false);
-                        return prev;
-                    }
-                    return prev + 1;
-                });
-            }, 2000); // 2 seconds per move
-        } else {
-            if (playIntervalRef.current) {
-                clearInterval(playIntervalRef.current);
-            }
-        }
-        return () => clearInterval(playIntervalRef.current);
-    }, [isPlaying, reviewMode, history.length]);
+  const playMoveSound = useCallback(
+    (idx) => {
+      if (!soundEnabled || idx <= 0) return;
+      const mv = timeline.verboseMoves[idx - 1];
+      if (!mv) return;
+      if (timeline.inCheckSquares[idx]) sound.check();
+      else if (mv.captured) sound.capture();
+      else sound.move();
+    },
+    [soundEnabled, timeline]
+  );
 
-    // Analyze game for review
-    const startReview = async () => {
-        if (!gameData) return;
+  const stepTo = useCallback(
+    (targetIdx) => {
+      const clamped = Math.max(0, Math.min(timeline.sanMoves.length, targetIdx));
+      setMoveIndex(clamped);
+      playMoveSound(clamped);
+    },
+    [timeline.sanMoves.length, playMoveSound]
+  );
 
-        setReviewMode(true);
-        setIsAnalyzing(true);
-        setMoveIndex(0);
-        setGameSummary(null);
+  const goStart = useCallback(() => stepTo(0), [stepTo]);
+  const goBack = useCallback(() => stepTo(moveIndex - 1), [stepTo, moveIndex]);
+  const goForward = useCallback(() => stepTo(moveIndex + 1), [stepTo, moveIndex]);
+  const goEnd = useCallback(() => stepTo(timeline.sanMoves.length), [stepTo, timeline.sanMoves.length]);
+  const toggleFlip = useCallback(() => setIsFlipped((f) => !f), []);
+  const togglePlay = useCallback(() => {
+    if (reviewMode && !drillActive) setIsPlaying((p) => !p);
+  }, [reviewMode, drillActive]);
 
-        try {
-            const res = await axios.post('/api/review/analyze-game', {
-                pgn_text: gameData.pgn_text,
-                white_name: gameData.white_username,
-                black_name: gameData.black_username,
-                depth: 12
-            });
-            setGameAnalysis(res.data.moves);
-            setGameSummary(res.data.summary);
-        } catch (err) {
-            console.error("Analysis failed:", err);
-        } finally {
-            setIsAnalyzing(false);
-        }
-    };
+  useChessKeyboard({
+    onPrev: goBack,
+    onNext: goForward,
+    onStart: goStart,
+    onEnd: goEnd,
+    onTogglePlay: togglePlay,
+    onFlip: toggleFlip,
+    onToggleThreats: toggleThreats,
+    enabled: !drillActive,
+  });
 
-    const bookStatus = useMemo(() => {
-        const { bookEndIndex, eco, name } = openingInfo;
-        if (bookEndIndex < 0) return { inBook: false, displayMove: 0, eco: null, name: null };
-        const inBook = moveIndex <= bookEndIndex;
-        return { inBook, displayMove: inBook ? moveIndex : bookEndIndex + 1, eco, name };
-    }, [openingInfo, moveIndex]);
+  const startReview = async (force = false) => {
+    if (!gameData) return;
+    setReviewMode(true);
+    setDrillActive(false);
 
-    const goToStart = () => setMoveIndex(0);
-    const goToEnd = () => setMoveIndex(history.length);
-    const goBack = () => setMoveIndex(prev => Math.max(0, prev - 1));
-    const goForward = () => setMoveIndex(prev => Math.min(history.length, prev + 1));
-    const jumpToMove = (idx) => setMoveIndex(idx + 1);
-    const jumpToMoveIndex = (idx) => setMoveIndex(idx + 1);
-
-    if (!gameData) {
-        return <div className="p-8 text-slate-400">Loading game...</div>;
+    if (!force && gameAnalysis.length > 0 && gameSummary) {
+      return;
     }
 
-    const orientation = gameData.black_username?.toLowerCase() === 'ablevens76' ? 'black' : 'white';
+    setIsAnalyzing(true);
+    try {
+      const data = await api.reviewGame({
+        pgn_text: gameData.pgn_text,
+        white_name: gameData.white_username,
+        black_name: gameData.black_username,
+        white_elo: gameData.white_elo || undefined,
+        black_elo: gameData.black_elo || undefined,
+        depth: 12,
+        game_id: gameData.id,
+        force,
+      });
+      setGameAnalysis(data.moves || []);
+      setGameSummary(data.summary || null);
+      setReviewCache(gameData.id, data);
+      if (data.summary?.eco) {
+        setOpeningInfo({
+          bookEndIndex: data.summary.book_end_index ?? -1,
+          eco: data.summary.eco,
+          name: data.summary.opening_name,
+        });
+      }
+      setMoveIndex(0);
+    } catch (err) {
+      console.error('Analysis failed:', err);
+      setErrorMsg(err.response?.data?.detail || 'Game analysis failed.');
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
 
-    const formatBookMove = (halfMoves) => {
-        if (halfMoves === 0) return "start";
-        const fullMove = Math.ceil(halfMoves / 2);
-        const isBlackMove = halfMoves % 2 === 0;
-        return isBlackMove ? `${fullMove}...` : `${fullMove}`;
-    };
+  // Mistakes eligible for Blunder Rewind active-recall drilling
+  const drillCandidates = useMemo(
+    () =>
+      gameAnalysis.filter(
+        (m) =>
+          !m.is_book &&
+          (m.classification === 'mistake' || m.classification === 'blunder') &&
+          m.best_move_uci
+      ),
+    [gameAnalysis]
+  );
 
+  const startDrill = () => {
+    if (drillCandidates.length === 0) return;
+    setDrillQueue(drillCandidates);
+    setDrillIdx(0);
+    setDrillHintLevel(0);
+    setDrillFeedback('');
+    setDrillRedeemed(0);
+    setIsPlaying(false);
+    setDrillActive(true);
+  };
+
+  const currentDrill = drillActive ? drillQueue[drillIdx] : null;
+
+  const handleDrillDrop = (from, to, promotion) => {
+    if (!currentDrill) return false;
+    const chess = new Chess(currentDrill.fen_before);
+    let moved;
+    try {
+      moved = chess.move({ from, to, promotion: promotion || 'q' });
+    } catch {
+      return false;
+    }
+    if (!moved) return false;
+    const uci = `${from}${to}${moved.promotion || ''}`;
+    if (uci === currentDrill.best_move_uci) {
+      if (soundEnabled) sound.success();
+      setDrillRedeemed((r) => r + 1);
+      setDrillFeedback(`✓ Nailed it! **${currentDrill.best_move}** was the best move.`);
+      return true;
+    }
+    if (soundEnabled) sound.blunder();
+    setDrillFeedback(`Not quite — ${moved.san} misses the tactic. Try again or take a hint!`);
+    return false;
+  };
+
+  const advanceDrill = () => {
+    if (drillIdx + 1 >= drillQueue.length) {
+      setDrillActive(false);
+      setDrillFeedback('');
+      return;
+    }
+    setDrillIdx((i) => i + 1);
+    setDrillHintLevel(0);
+    setDrillFeedback('');
+  };
+
+  const orientation = isFlipped ? 'black' : 'white';
+  const activeFen = currentDrill ? currentDrill.fen_before : timeline.fens[moveIndex] || STARTING_FEN;
+  const activeLastMove = currentDrill
+    ? currentDrill.move_index > 0
+      ? timeline.lastMoves[currentDrill.move_index]
+      : null
+    : timeline.lastMoves[moveIndex];
+  const activeCheckSq = currentDrill ? null : timeline.inCheckSquares[moveIndex];
+  const currentAnalysisMove =
+    reviewMode && !drillActive && moveIndex > 0 ? gameAnalysis[moveIndex - 1] : null;
+
+  // Dual SVG tactical arrows: crimson = blunder played, emerald = engine best move
+  const boardArrows = useMemo(() => {
+    if (currentDrill) {
+      if (drillHintLevel >= 2) {
+        const bm = parseUciMove(currentDrill.best_move_uci);
+        if (bm) return [{ from: bm.from, to: bm.to, color: '#10b981', dashed: drillHintLevel === 2 }];
+      }
+      return [];
+    }
+    if (!currentAnalysisMove) return [];
+    const list = [];
+    if (
+      currentAnalysisMove.classification === 'inaccuracy' ||
+      currentAnalysisMove.classification === 'mistake' ||
+      currentAnalysisMove.classification === 'blunder'
+    ) {
+      const played = parseUciMove(currentAnalysisMove.move_uci);
+      if (played) list.push({ from: played.from, to: played.to, color: '#ef4444' });
+      const best = parseUciMove(currentAnalysisMove.best_move_uci);
+      if (best) list.push({ from: best.from, to: best.to, color: '#10b981' });
+    } else if (currentAnalysisMove.classification === 'brilliant' || currentAnalysisMove.classification === 'great') {
+      const played = parseUciMove(currentAnalysisMove.move_uci);
+      if (played) list.push({ from: played.from, to: played.to, color: '#06b6d4' });
+    }
+    return list;
+  }, [currentDrill, drillHintLevel, currentAnalysisMove]);
+
+  const drillHintSquare =
+    currentDrill && drillHintLevel >= 1 ? currentDrill.best_move_uci?.slice(0, 2) : null;
+
+  const bookInMove = moveIndex - 1 <= openingInfo.bookEndIndex && openingInfo.bookEndIndex >= 0;
+
+  if (errorMsg && !gameData) {
     return (
-        <div className="flex h-full">
-            {/* Left: Queen Chat */}
-            <div className="w-80 h-full">
-                <QueenChat
-                    fen={currentFen}
-                    pgn={gameData.pgn_text}
-                    moveNumber={moveIndex}
-                    totalMoves={history.length}
-                />
-            </div>
-
-            {/* Center: Board */}
-            <div className="flex-1 flex flex-col items-center justify-center bg-slate-900 p-4">
-                <div className="mb-4 text-center">
-                    <h2 className="text-xl font-bold text-white">
-                        {gameData.white_username} ({gameData.white_result}) vs {gameData.black_username} ({gameData.black_result})
-                    </h2>
-                    <div className="text-slate-400 text-sm">{new Date(gameData.date_played).toLocaleDateString()}</div>
-
-                    {/* Estimated Ratings (shown in review mode) */}
-                    {reviewMode && gameSummary && (
-                        <div className="mt-3 flex items-center justify-center gap-8">
-                            <div className="text-center">
-                                <div className="text-xs text-slate-500 uppercase">White played like</div>
-                                <div className="text-2xl font-bold text-white bg-slate-800 px-4 py-1 rounded-lg">
-                                    ~{gameSummary.white_rating}
-                                </div>
-                            </div>
-                            <div className="text-center">
-                                <div className="text-xs text-slate-500 uppercase">Black played like</div>
-                                <div className="text-2xl font-bold text-slate-300 bg-slate-800 px-4 py-1 rounded-lg border border-slate-600">
-                                    ~{gameSummary.black_rating}
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
-                    {/* Queen's Game Summary (shown in review mode) */}
-                    {reviewMode && gameSummary && (
-                        <div className="mt-3 max-w-lg mx-auto p-3 bg-purple-900/30 rounded-lg border border-purple-800">
-                            <div className="text-sm text-purple-200">{gameSummary.queen_summary}</div>
-                        </div>
-                    )}
-
-                    {/* Opening Info */}
-                    <div className="mt-2 flex items-center justify-center gap-2 flex-wrap">
-                        {bookStatus.name && (
-                            <span className="text-emerald-400 font-semibold px-3 py-1 bg-slate-800 rounded-full">
-                                {bookStatus.eco}: {bookStatus.name}
-                            </span>
-                        )}
-                        <span className={`px-3 py-1 rounded-full text-sm font-medium ${bookStatus.inBook ? 'bg-emerald-900 text-emerald-300' : 'bg-amber-900 text-amber-300'
-                            }`}>
-                            {bookStatus.inBook
-                                ? `📖 In Book (move ${formatBookMove(moveIndex)})`
-                                : openingInfo.bookEndIndex >= 0
-                                    ? `📕 Off Book (left at move ${formatBookMove(openingInfo.bookEndIndex + 1)})`
-                                    : `📕 No book match`
-                            }
-                        </span>
-                    </div>
-                </div>
-
-                {/* Board + Eval Bar + Captured Pieces */}
-                <div className="flex items-center">
-                    <EvalBar fen={currentFen} orientation={orientation} />
-                    <CapturedPieces fen={currentFen} orientation={orientation} side="left" />
-                    <ChessBoard position={currentFen} orientation={orientation} />
-                    <CapturedPieces fen={currentFen} orientation={orientation} side="right" />
-                </div>
-
-                <div className="text-slate-400 text-sm mt-2">
-                    Move {moveIndex} of {history.length}
-                </div>
-
-                <div className="flex gap-2 mt-4">
-                    <button onClick={goToStart} className="px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded text-white font-bold" disabled={moveIndex === 0}>⏮</button>
-                    <button onClick={goBack} className="px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded text-white font-bold" disabled={moveIndex === 0}>◀</button>
-                    <button onClick={goForward} className="px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded text-white font-bold" disabled={moveIndex === history.length}>▶</button>
-                    <button onClick={goToEnd} className="px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded text-white font-bold" disabled={moveIndex === history.length}>⏭</button>
-                </div>
-
-                {/* Review Mode Toggle */}
-                <div className="flex gap-2 mt-4">
-                    {!reviewMode ? (
-                        <button
-                            onClick={startReview}
-                            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 rounded text-white font-bold transition-colors"
-                        >
-                            🎬 Analyze Game
-                        </button>
-                    ) : isAnalyzing ? (
-                        <div className="flex items-center gap-3 px-4 py-2 bg-indigo-900 rounded text-indigo-200">
-                            <div className="w-5 h-5 border-2 border-indigo-400 border-t-transparent rounded-full animate-spin"></div>
-                            <span>Analyzing with Stockfish...</span>
-                        </div>
-                    ) : (
-                        <button
-                            onClick={() => { setReviewMode(false); setIsPlaying(false); setGameSummary(null); }}
-                            className="px-4 py-2 bg-slate-600 hover:bg-slate-500 rounded text-white font-bold transition-colors"
-                        >
-                            Exit Review
-                        </button>
-                    )}
-                </div>
-
-                <button onClick={() => navigate('/games')} className="mt-4 text-slate-500 hover:text-slate-300 text-sm">
-                    ← Back to Games
-                </button>
-            </div>
-
-            {/* Right: Move List or Game Review */}
-            <div className="w-96 h-full">
-                {reviewMode ? (
-                    <GameReviewPanel
-                        analysis={gameAnalysis}
-                        currentMoveIndex={moveIndex - 1}
-                        onMoveClick={jumpToMoveIndex}
-                        isPlaying={isPlaying}
-                        onPlayPause={() => setIsPlaying(!isPlaying)}
-                        isLoading={isAnalyzing}
-                    />
-                ) : (
-                    <MoveList
-                        history={history.map((san, i) => ({ san, index: i }))}
-                        currentMoveIndex={moveIndex - 1}
-                        bookBreakIndex={openingInfo.bookEndIndex >= 0 ? openingInfo.bookEndIndex + 1 : -1}
-                        onJumpToMove={jumpToMove}
-                    />
-                )}
-            </div>
-        </div>
+      <div className="p-8 text-center space-y-3">
+        <div className="text-rose-400 font-semibold">{errorMsg}</div>
+        <button
+          type="button"
+          onClick={() => navigate('/games')}
+          className="px-4 py-2 bg-slate-800 rounded-lg text-sm text-white hover:bg-slate-700"
+        >
+          ← Back to Games
+        </button>
+      </div>
     );
+  }
+
+  if (!gameData) {
+    return <div className="p-8 text-slate-400">Loading game...</div>;
+  }
+
+  const cachedEvalCp = currentAnalysisMove
+    ? currentAnalysisMove.eval_after
+    : reviewMode && gameAnalysis.length > 0 && moveIndex === 0
+    ? gameAnalysis[0].eval_before
+    : undefined;
+  const cachedMate = currentAnalysisMove ? currentAnalysisMove.mate_after : null;
+
+  return (
+    <div className="flex h-full min-h-0 w-full overflow-hidden">
+      {/* Left: Queen Chat */}
+      <div className="hidden lg:block w-72 xl:w-80 shrink-0 h-full min-h-0">
+        <QueenChat
+          key={gameId}
+          fen={activeFen}
+          pgn={timeline.sanMoves.slice(0, moveIndex).join(' ')}
+          moveNumber={moveIndex}
+          totalMoves={timeline.sanMoves.length}
+        />
+      </div>
+
+      {/* Center: Scroll-safe board arena */}
+      <div className="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col items-center p-4 gap-3 bg-slate-950">
+        <div className="text-center max-w-xl w-full">
+          <h2 className="text-base sm:text-lg font-bold text-white truncate">
+            {gameData.white_username}{' '}
+            <span className="text-slate-500 font-normal">vs</span>{' '}
+            {gameData.black_username}
+          </h2>
+          <div className="mt-1 flex items-center justify-center flex-wrap gap-2 text-xs">
+            <span className="text-slate-400">
+              {new Date(gameData.date_played).toLocaleDateString()}
+            </span>
+            {openingInfo.name && (
+              <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-emerald-300 font-medium">
+                {openingInfo.eco}: {openingInfo.name}
+              </span>
+            )}
+            <span
+              className={`px-2 py-0.5 rounded-full font-medium ${
+                bookInMove
+                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-800/50'
+                  : 'bg-amber-950 text-amber-300 border border-amber-800/50'
+              }`}
+            >
+              {bookInMove
+                ? `📖 In Book (${plyToMoveLabel(moveIndex)})`
+                : openingInfo.bookEndIndex >= 0
+                ? `📕 Off Book (move ${plyToMoveLabel(openingInfo.bookEndIndex + 1)})`
+                : '📕 Out of book'}
+            </span>
+          </div>
+
+          {reviewMode && gameSummary && !currentDrill && (
+            <div className="mt-2 p-2.5 rounded-lg bg-purple-950/40 border border-purple-800/50 text-xs text-purple-100 leading-relaxed">
+              {gameSummary.queen_summary}
+            </div>
+          )}
+
+          {currentDrill && (
+            <div className="mt-2 p-3 rounded-lg bg-amber-950/50 border border-amber-600/60 text-xs text-amber-100 space-y-2">
+              <div className="font-bold flex items-center justify-between">
+                <span>
+                  ⚡ Blunder Rewind {drillIdx + 1}/{drillQueue.length} — You played{' '}
+                  <code className="text-rose-300">{currentDrill.move}</code> (-{currentDrill.win_loss.toFixed(1)}% Win%)
+                </span>
+                <span className="text-emerald-300">Redeemed: {drillRedeemed}</span>
+              </div>
+              <div>Find a better move for {currentDrill.is_white ? 'White' : 'Black'} on the board!</div>
+              {drillFeedback && <div className="font-semibold text-white">{drillFeedback.replace(/\*\*/g, '')}</div>}
+              <div className="flex items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDrillHintLevel((h) => Math.min(3, h + 1))}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-700/50"
+                >
+                  💡 Hint ({drillHintLevel}/3)
+                </button>
+                <button
+                  type="button"
+                  onClick={advanceDrill}
+                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                >
+                  {drillIdx + 1 >= drillQueue.length ? 'Finish Drill' : 'Next Mistake →'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrillActive(false)}
+                  className="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"
+                >
+                  Exit
+                </button>
+              </div>
+              {drillHintLevel >= 3 && (
+                <div className="text-emerald-300 font-mono">
+                  Solution: {currentDrill.best_move}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Board + EvalBar + Captured */}
+        <div className="w-full flex items-center justify-center gap-1 max-w-[740px]">
+          <EvalBar
+            fen={activeFen}
+            orientation={orientation}
+            evalCp={cachedEvalCp}
+            mateIn={cachedMate}
+            hidden={Boolean(currentDrill)}
+          />
+          <CapturedPieces fen={activeFen} orientation={orientation} side="left" />
+          <ChessBoard
+            position={activeFen}
+            orientation={orientation}
+            onPieceDrop={currentDrill ? handleDrillDrop : undefined}
+            lastMove={activeLastMove}
+            checkSquare={activeCheckSq}
+            arrows={boardArrows}
+            showThreats={showThreats}
+            hintSquare={drillHintSquare}
+          />
+          <CapturedPieces fen={activeFen} orientation={orientation} side="right" />
+        </div>
+
+        {/* Controls */}
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button type="button" aria-label="First move" onClick={goStart} disabled={moveIndex === 0 || Boolean(currentDrill)} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded-md text-white font-bold text-sm">⏮</button>
+          <button type="button" aria-label="Previous move" onClick={goBack} disabled={moveIndex === 0 || Boolean(currentDrill)} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded-md text-white font-bold text-sm">◀</button>
+          <span className="text-xs font-mono text-slate-400 px-2">
+            {moveIndex} / {timeline.sanMoves.length}
+          </span>
+          <button type="button" aria-label="Next move" onClick={goForward} disabled={moveIndex === timeline.sanMoves.length || Boolean(currentDrill)} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded-md text-white font-bold text-sm">▶</button>
+          <button type="button" aria-label="Last move" onClick={goEnd} disabled={moveIndex === timeline.sanMoves.length || Boolean(currentDrill)} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded-md text-white font-bold text-sm">⏭</button>
+
+          <button
+            type="button"
+            onClick={toggleFlip}
+            title="Flip Board (F)"
+            className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-md text-xs font-semibold text-slate-200 border border-slate-700"
+          >
+            ⇅ Flip (F)
+          </button>
+          <button
+            type="button"
+            onClick={toggleThreats}
+            title="Threat X-Ray (T)"
+            className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors ${
+              showThreats
+                ? 'bg-amber-600 text-slate-950 border-amber-400'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+            }`}
+          >
+            🎯 Threats (T)
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {!reviewMode ? (
+            <button
+              type="button"
+              onClick={() => startReview(false)}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 rounded-lg text-white font-bold text-sm transition-colors"
+            >
+              🎬 Analyze Game
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setReviewMode(false)}
+                className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg text-white font-semibold text-xs"
+              >
+                Show Move List
+              </button>
+              <button
+                type="button"
+                onClick={() => startReview(true)}
+                disabled={isAnalyzing}
+                className="px-3 py-1.5 bg-indigo-900 hover:bg-indigo-800 rounded-lg text-indigo-200 font-semibold text-xs disabled:opacity-50"
+              >
+                ↻ Re-analyze
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => navigate('/games')}
+            className="px-3 py-1.5 text-slate-400 hover:text-white text-xs"
+          >
+            ← Back to Games
+          </button>
+        </div>
+        <div className="text-[11px] text-slate-500">
+          Shortcuts: <kbd className="px-1 bg-slate-800 rounded">←/→</kbd> step · <kbd className="px-1 bg-slate-800 rounded">Space</kbd> play · <kbd className="px-1 bg-slate-800 rounded">F</kbd> flip · <kbd className="px-1 bg-slate-800 rounded">T</kbd> Threat X-Ray · Right-drag to draw arrows
+        </div>
+      </div>
+
+      {/* Right: MoveList or GameReview */}
+      <div className="w-80 xl:w-96 shrink-0 h-full min-h-0">
+        {reviewMode ? (
+          <GameReviewPanel
+            analysis={gameAnalysis}
+            summary={gameSummary}
+            currentMoveIndex={moveIndex - 1}
+            onMoveClick={(idx) => stepTo(idx + 1)}
+            isPlaying={isPlaying}
+            onPlayPause={togglePlay}
+            isLoading={isAnalyzing}
+            drillCount={drillCandidates.length}
+            onStartDrill={startDrill}
+            drillActive={drillActive}
+          />
+        ) : (
+          <MoveList
+            history={timeline.sanMoves.map((san, i) => ({ san, index: i }))}
+            currentMoveIndex={moveIndex - 1}
+            bookBreakIndex={openingInfo.bookEndIndex >= 0 ? openingInfo.bookEndIndex + 1 : -1}
+            onJumpToMove={(idx) => stepTo(idx + 1)}
+          />
+        )}
+      </div>
+    </div>
+  );
 }
