@@ -1,92 +1,95 @@
-import { useState, useEffect } from 'react';
-import axios from 'axios';
+import { useEffect, useState } from 'react';
+import { api } from '../api/client';
+import { evalToWinPercent, formatEval } from '../utils/chessFormat';
 
-export default function EvalBar({ fen, orientation = 'white' }) {
-    const [evaluation, setEvaluation] = useState(0);
-    const [evalText, setEvalText] = useState("0.00");
-    const [loading, setLoading] = useState(false);
+export default function EvalBar({
+  fen,
+  orientation = 'white',
+  evalCp = undefined,
+  mateIn = null,
+  hidden = false,
+}) {
+  const [fetchedEval, setFetchedEval] = useState({ cp: 0, mateIn: null });
+  const [loading, setLoading] = useState(false);
 
-    useEffect(() => {
-        if (!fen || fen === 'start') {
-            setEvaluation(0);
-            setEvalText("0.00");
-            return;
-        }
+  const hasCachedEval = evalCp !== undefined && evalCp !== null;
+  const isStartFen = !fen || fen === 'start';
 
-        const fetchEval = async () => {
-            setLoading(true);
-            try {
-                const res = await axios.get(`/api/chat/analyze?fen=${encodeURIComponent(fen)}&depth=12`);
-                if (res.data.eval_cp !== undefined) {
-                    const cp = res.data.eval_cp;
-                    setEvaluation(cp);
+  useEffect(() => {
+    if (hidden || hasCachedEval || isStartFen) return;
 
-                    // Format evaluation text
-                    if (Math.abs(cp) > 9000) {
-                        setEvalText(cp > 0 ? "M" : "-M");
-                    } else {
-                        setEvalText((cp / 100).toFixed(2));
-                    }
-                }
-            } catch (err) {
-                console.error("Eval error:", err);
-            } finally {
-                setLoading(false);
-            }
-        };
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setLoading(true);
+      api
+        .analyzePosition(fen, 10, controller.signal)
+        .then((data) => {
+          setFetchedEval({ cp: data.eval_cp ?? 0, mateIn: data.mate_in ?? null });
+        })
+        .catch((err) => {
+          if (err.name !== 'CanceledError' && err.code !== 'ERR_CANCELED') {
+            console.debug('Eval fetch skipped:', err.message);
+          }
+        })
+        .finally(() => setLoading(false));
+    }, 180);
 
-        // Debounce to avoid too many requests during rapid navigation
-        const timer = setTimeout(fetchEval, 200);
-        return () => clearTimeout(timer);
-    }, [fen]);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [fen, hasCachedEval, hidden, isStartFen]);
 
-    // Calculate bar percentages (clamped to -500 to +500 cp for display)
-    const clampedEval = Math.max(-500, Math.min(500, evaluation));
-    const whitePercent = 50 + (clampedEval / 10); // 0-100%
-    const blackPercent = 100 - whitePercent;
-
-    // Flip if orientation is black
-    const topPercent = orientation === 'white' ? blackPercent : whitePercent;
-    const bottomPercent = orientation === 'white' ? whitePercent : blackPercent;
-    const topColor = orientation === 'white' ? '#1e293b' : '#f1f5f9';
-    const bottomColor = orientation === 'white' ? '#f1f5f9' : '#1e293b';
-
+  if (hidden) {
     return (
-        <div className="flex flex-col items-center mr-2">
-            {/* Eval Score */}
-            <div className={`text-xs font-bold mb-1 ${evaluation >= 0 ? 'text-slate-200' : 'text-slate-400'}`}>
-                {evaluation >= 0 ? '+' : ''}{evalText}
-            </div>
-
-            {/* Bar */}
-            <div className="w-6 h-[448px] rounded overflow-hidden border border-slate-600 flex flex-col relative">
-                {/* Top (Black if white orientation) */}
-                <div
-                    className="w-full transition-all duration-300 ease-out"
-                    style={{
-                        height: `${topPercent}%`,
-                        backgroundColor: topColor
-                    }}
-                />
-                {/* Bottom (White if white orientation) */}
-                <div
-                    className="w-full transition-all duration-300 ease-out"
-                    style={{
-                        height: `${bottomPercent}%`,
-                        backgroundColor: bottomColor
-                    }}
-                />
-
-                {/* Center line */}
-                <div className="absolute top-1/2 left-0 right-0 h-px bg-slate-500" />
-
-                {/* Loading indicator */}
-                {loading && (
-                    <div className="absolute inset-0 bg-slate-900/50 flex items-center justify-center">
-                        <div className="w-2 h-2 bg-blue-400 rounded-full animate-pulse" />
-                    </div>
-                )}
-            </div>
+      <div className="flex flex-col items-center mr-2 self-stretch justify-center">
+        <div className="w-7 flex-1 min-h-[280px] rounded-md border border-slate-700 bg-slate-800/80 flex items-center justify-center">
+          <span className="text-[11px] font-bold text-slate-500 -rotate-90 whitespace-nowrap">
+            HIDDEN
+          </span>
         </div>
+      </div>
     );
+  }
+
+  const activeCp = hasCachedEval ? evalCp : isStartFen ? 0 : fetchedEval.cp;
+  const activeMate = hasCachedEval ? mateIn : isStartFen ? null : fetchedEval.mateIn;
+  const whitePct = evalToWinPercent(activeCp, activeMate);
+  const blackPct = 100 - whitePct;
+
+  const topPct = orientation === 'white' ? blackPct : whitePct;
+  const bottomPct = orientation === 'white' ? whitePct : blackPct;
+  const topColor = orientation === 'white' ? '#1e293b' : '#f1f5f9';
+  const bottomColor = orientation === 'white' ? '#f1f5f9' : '#1e293b';
+
+  const label = formatEval(activeCp, activeMate);
+
+  return (
+    <div className="flex flex-col items-center mr-2 self-stretch">
+      <div
+        className={`text-[11px] font-mono font-bold mb-1 ${
+          activeCp >= 0 ? 'text-slate-100' : 'text-slate-400'
+        }`}
+        aria-label={`Position evaluation ${label}`}
+      >
+        {label}
+      </div>
+      <div className="w-7 flex-1 min-h-[280px] rounded-md overflow-hidden border border-slate-700 flex flex-col relative shadow-inner">
+        <div
+          className="w-full transition-all duration-300 ease-out"
+          style={{ height: `${topPct}%`, backgroundColor: topColor }}
+        />
+        <div
+          className="w-full transition-all duration-300 ease-out"
+          style={{ height: `${bottomPct}%`, backgroundColor: bottomColor }}
+        />
+        <div className="absolute top-1/2 left-0 right-0 h-px bg-slate-500/70" />
+        {loading && (
+          <div className="absolute inset-0 bg-slate-900/35 flex items-center justify-center">
+            <div className="w-2 h-2 bg-emerald-400 rounded-full animate-pulse" />
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }

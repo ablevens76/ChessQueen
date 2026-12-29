@@ -1,41 +1,39 @@
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Query
+
+from .. import config
+from ..models import ChatRequest, ChatResponse
 from ..services.queen_chat import get_queen_service
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
-class ChatRequest(BaseModel):
-    message: str
-    fen: str
-    pgn: str = ""
-    move_number: int = 0
-    total_moves: int = 0
-
-class ChatResponse(BaseModel):
-    response: str
 
 @router.post("/queen", response_model=ChatResponse)
-async def chat_with_queen(request: ChatRequest):
-    """Send a message to The Queen chess coach."""
+def chat_with_queen(request: ChatRequest):
+    """Send a message to The Queen (offline-first tactical dossier + optional Ollama tone layer)."""
     try:
         queen = get_queen_service()
-        response = queen.chat(
+        result = queen.chat(
             message=request.message,
             fen=request.fen,
             pgn=request.pgn,
             move_number=request.move_number,
-            total_moves=request.total_moves
+            total_moves=request.total_moves,
+            history=[m.model_dump() for m in request.history],
         )
-        return ChatResponse(response=response)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return ChatResponse(**result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 @router.get("/analyze")
-async def analyze_position(fen: str, depth: int = 15):
-    """Get Stockfish analysis for a position."""
+def analyze_position(
+    fen: str = Query(..., min_length=1, max_length=120),
+    depth: int = Query(default=config.DEFAULT_DEPTH, ge=config.MIN_DEPTH, le=config.MAX_DEPTH),
+):
+    """Get engine evaluation and verified tactical dossier for a position."""
     try:
-        queen = get_queen_service()
-        analysis = queen.analyze_position(fen, depth)
-        return analysis
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return get_queen_service().analyze_position(fen, depth=depth)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
